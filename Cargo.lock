@@ -1085,7 +1085,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 [[package]]
 name = "malabar-core"
 version = "0.1.0"
-source = "git+https://github.com/snailsquid/malabar-core.git?branch=main#6db9062281805fda13b185b42515889369f18270"
+source = "git+https://github.com/snailsquid/malabar-core.git?branch=main#5ff3edd8aa8f41106788ea475cb11f179c0ccf29"
 dependencies = [
  "aes-gcm",
  "argon2",

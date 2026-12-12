@@ -298,7 +298,7 @@ async fn webhook_verifies_hmac_routes_to_engine_and_caches_group_admins() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. Signed group admin `!prefix ?` triggers admin lookup + outbound reply via WAHA.
+    // 2. Signed group admin `.prefix ?` triggers admin lookup + outbound reply via WAHA.
     let payload = serde_json::to_vec(&json!({
         "event": "message",
         "session": "default",
@@ -307,7 +307,7 @@ async fn webhook_verifies_hmac_routes_to_engine_and_caches_group_admins() {
             "from": "120363@g.us",
             "participant": "628111@c.us",
             "fromMe": false,
-            "body": "!prefix ?",
+            "body": ".prefix ?",
             "timestamp": 1735000000
         }
     }))
