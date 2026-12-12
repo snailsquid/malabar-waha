@@ -1,5 +1,7 @@
 # malabar-waha
 
+> **Full documentation:** See the **[Malabar Wiki](https://github.com/snailsquid/malabar-core/wiki)** ([Using Malabar](https://github.com/snailsquid/malabar-core/wiki/Using-Malabar) · [Registry & Publishing](https://github.com/snailsquid/malabar-core/wiki/Registry-and-Publishing) · [Self-Hosting](https://github.com/snailsquid/malabar-core/wiki/Self-Hosting)).
+
 WAHA (WhatsApp HTTP API, `GOWS` engine) `PlatformAdapter` and webhook bridge for [`malabar-core`](https://github.com/snailsquid/malabar-core).
 
 ## Features
