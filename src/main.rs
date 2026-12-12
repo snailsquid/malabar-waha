@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use malabar_core::{
-    AllowAllPolicy, CompositeRegistry, EngineConfig, IndexSource, LocalFolderRegistry,
-    MalabarEngine, MarketplaceRegistry, MemoryPersistence, PersistenceAdapter, RegistryAdapter,
-    SecretBox, SqlitePersistence,
+    CompositeRegistry, EngineConfig, IndexSource, LocalFolderRegistry, MalabarEngine,
+    MarketplaceRegistry, MemoryPersistence, PersistenceAdapter, RegistryAdapter, SecretBox,
+    SqlitePersistence,
 };
-use malabar_waha::{WahaAdapter, WahaConfig, WebhookState, webhook_router};
+use malabar_waha::{
+    InboundCooldown, InboundCooldownConfig, OutboundRateLimitConfig, TypingConfig, WahaAdapter,
+    WahaConfig, WebhookState, WhatsAppPolicy, WhatsAppPolicyConfig, webhook_router,
+};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -57,7 +60,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     info!(registry = %registry_summary, "initialized plugin registry");
-    let policy = Arc::new(AllowAllPolicy);
+    let rate_limit_cfg = load_outbound_rate_limit_config();
+    let typing_cfg = load_typing_config();
+    let inbound_cooldown_cfg = load_inbound_cooldown_config();
+    let policy_cfg = load_policy_config();
+
+    if !rate_limit_cfg.enabled {
+        warn!("WAHA_RATE_LIMIT_ENABLED=false; outbound anti-ban pacing & rate limiting DISABLED");
+    }
+    if !inbound_cooldown_cfg.enabled {
+        warn!("WAHA_INBOUND_COOLDOWN_ENABLED=false; inbound anti-spam cooldowns DISABLED");
+    }
+    info!(
+        outbound_enabled = rate_limit_cfg.enabled,
+        global_max_per_min = rate_limit_cfg.global_max_per_min,
+        global_burst = rate_limit_cfg.global_burst,
+        per_chat_interval_ms = rate_limit_cfg.per_chat_interval.as_millis() as u64,
+        dm_max_per_hour = rate_limit_cfg.dm_max_per_hour,
+        max_queue_wait_ms = rate_limit_cfg.max_queue_wait.as_millis() as u64,
+        typing_enabled = typing_cfg.enabled,
+        inbound_cooldown_enabled = inbound_cooldown_cfg.enabled,
+        policy_max_outbound_actions = policy_cfg.max_outbound_actions,
+        policy_max_jobs_per_plugin = policy_cfg.max_jobs_per_plugin,
+        "initialized WhatsApp anti-ban safeguards"
+    );
+
+    let policy = Arc::new(WhatsAppPolicy::new(policy_cfg));
 
     let secrets = match secret_key {
         Some(pass) => Some(SecretBox::from_passphrase(&pass)?),
@@ -77,12 +105,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     ));
 
-    let adapter = Arc::new(WahaAdapter::new(WahaConfig::new(
-        waha_base_url,
-        waha_api_key,
-        waha_session,
-        instance_id,
-    ))?);
+    let adapter = Arc::new(WahaAdapter::new(
+        WahaConfig::new(waha_base_url, waha_api_key, waha_session, instance_id)
+            .with_rate_limit(rate_limit_cfg)
+            .with_typing(typing_cfg),
+    )?);
     if let Some(url) = webhook_public_url.as_deref() {
         adapter
             .ensure_session_webhook(url, webhook_secret.as_deref())
@@ -96,11 +123,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, sched_handle) = engine.spawn_scheduler(Duration::from_secs(1));
 
-    let app = webhook_router(WebhookState {
-        engine,
-        adapter,
-        webhook_secret,
-    });
+    let app = webhook_router(
+        WebhookState::new(engine, adapter, webhook_secret)
+            .with_inbound_cooldown(Arc::new(InboundCooldown::new(inbound_cooldown_cfg))),
+    );
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     info!(%bind_addr, "malabar-waha listening for WAHA webhooks at POST /webhook");
@@ -184,6 +210,110 @@ async fn build_registry(
     }
 }
 
+fn load_outbound_rate_limit_config() -> OutboundRateLimitConfig {
+    let d = OutboundRateLimitConfig::default();
+    let jitter_min = Duration::from_millis(env_u64(
+        "WAHA_JITTER_MIN_MS",
+        d.jitter_min.as_millis() as u64,
+    ));
+    let mut jitter_max = Duration::from_millis(env_u64(
+        "WAHA_JITTER_MAX_MS",
+        d.jitter_max.as_millis() as u64,
+    ));
+    if jitter_max < jitter_min {
+        warn!(
+            jitter_min_ms = jitter_min.as_millis() as u64,
+            jitter_max_ms = jitter_max.as_millis() as u64,
+            "WAHA_JITTER_MAX_MS < WAHA_JITTER_MIN_MS; clamping max to min"
+        );
+        jitter_max = jitter_min;
+    }
+
+    let backoff_initial = Duration::from_millis(env_u64(
+        "WAHA_BACKOFF_INITIAL_MS",
+        d.backoff_initial.as_millis() as u64,
+    ));
+    let mut backoff_max = Duration::from_millis(env_u64(
+        "WAHA_BACKOFF_MAX_MS",
+        d.backoff_max.as_millis() as u64,
+    ));
+    if backoff_max < backoff_initial {
+        warn!(
+            backoff_initial_ms = backoff_initial.as_millis() as u64,
+            backoff_max_ms = backoff_max.as_millis() as u64,
+            "WAHA_BACKOFF_MAX_MS < WAHA_BACKOFF_INITIAL_MS; clamping max to initial"
+        );
+        backoff_max = backoff_initial;
+    }
+
+    OutboundRateLimitConfig {
+        enabled: env_bool("WAHA_RATE_LIMIT_ENABLED", d.enabled),
+        global_max_per_min: env_u32("WAHA_GLOBAL_MAX_PER_MIN", d.global_max_per_min),
+        global_burst: env_u32("WAHA_GLOBAL_BURST", d.global_burst),
+        global_min_interval: Duration::from_millis(env_u64(
+            "WAHA_GLOBAL_MIN_INTERVAL_MS",
+            d.global_min_interval.as_millis() as u64,
+        )),
+        per_chat_interval: Duration::from_millis(env_u64(
+            "WAHA_PER_CHAT_INTERVAL_MS",
+            d.per_chat_interval.as_millis() as u64,
+        )),
+        jitter_min,
+        jitter_max,
+        dm_max_per_hour: env_u32("WAHA_DM_MAX_PER_HOUR", d.dm_max_per_hour),
+        dm_burst: env_u32("WAHA_DM_BURST", d.dm_burst),
+        reaction_max_per_min: env_u32("WAHA_REACTION_MAX_PER_MIN", d.reaction_max_per_min),
+        reaction_burst: env_u32("WAHA_REACTION_BURST", d.reaction_burst),
+        poll_max_per_min: env_u32("WAHA_POLL_MAX_PER_MIN", d.poll_max_per_min),
+        poll_burst: env_u32("WAHA_POLL_BURST", d.poll_burst),
+        max_concurrent: env_usize("WAHA_MAX_CONCURRENT_SENDS", d.max_concurrent).max(1),
+        max_queue_depth: env_usize("WAHA_MAX_QUEUE_DEPTH", d.max_queue_depth).max(1),
+        max_queue_wait: Duration::from_millis(env_u64(
+            "WAHA_MAX_QUEUE_WAIT_MS",
+            d.max_queue_wait.as_millis() as u64,
+        )),
+        backoff_initial,
+        backoff_max,
+    }
+}
+
+fn load_typing_config() -> TypingConfig {
+    let d = TypingConfig::default();
+    TypingConfig {
+        enabled: env_bool("WAHA_TYPING_ENABLED", d.enabled),
+        duration: Duration::from_millis(env_u64(
+            "WAHA_TYPING_DURATION_MS",
+            d.duration.as_millis() as u64,
+        )),
+    }
+}
+
+fn load_inbound_cooldown_config() -> InboundCooldownConfig {
+    let d = InboundCooldownConfig::default();
+    InboundCooldownConfig {
+        enabled: env_bool("WAHA_INBOUND_COOLDOWN_ENABLED", d.enabled),
+        user_cooldown: Duration::from_millis(env_u64(
+            "WAHA_INBOUND_USER_COOLDOWN_MS",
+            d.user_cooldown.as_millis() as u64,
+        )),
+        user_burst: env_u32("WAHA_INBOUND_USER_BURST", d.user_burst),
+        room_cooldown: Duration::from_millis(env_u64(
+            "WAHA_INBOUND_ROOM_COOLDOWN_MS",
+            d.room_cooldown.as_millis() as u64,
+        )),
+        room_burst: env_u32("WAHA_INBOUND_ROOM_BURST", d.room_burst),
+    }
+}
+
+fn load_policy_config() -> WhatsAppPolicyConfig {
+    let d = WhatsAppPolicyConfig::default();
+    WhatsAppPolicyConfig {
+        max_outbound_actions: env_usize("WAHA_POLICY_MAX_OUTBOUND_ACTIONS", d.max_outbound_actions)
+            .max(1),
+        max_jobs_per_plugin: env_usize("WAHA_POLICY_MAX_JOBS_PER_PLUGIN", d.max_jobs_per_plugin),
+    }
+}
+
 fn env_or(key: &str, default: &str) -> String {
     env::var(key)
         .ok()
@@ -193,6 +323,50 @@ fn env_or(key: &str, default: &str) -> String {
 
 fn env_opt(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match env_opt(key) {
+        None => default,
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                warn!(env = key, value = %v, default, "invalid boolean env var; using default");
+                default
+            }
+        },
+    }
+}
+
+fn env_u32(key: &str, default: u32) -> u32 {
+    match env_opt(key) {
+        None => default,
+        Some(v) => v.trim().parse().unwrap_or_else(|_| {
+            warn!(env = key, value = %v, default, "invalid u32 env var; using default");
+            default
+        }),
+    }
+}
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    match env_opt(key) {
+        None => default,
+        Some(v) => v.trim().parse().unwrap_or_else(|_| {
+            warn!(env = key, value = %v, default, "invalid u64 env var; using default");
+            default
+        }),
+    }
+}
+
+fn env_usize(key: &str, default: usize) -> usize {
+    match env_opt(key) {
+        None => default,
+        Some(v) => v.trim().parse().unwrap_or_else(|_| {
+            warn!(env = key, value = %v, default, "invalid usize env var; using default");
+            default
+        }),
+    }
 }
 
 async fn shutdown_signal() {

@@ -17,6 +17,7 @@ use serde_json::Value;
 use sha2::Sha512;
 use tracing::{debug, error, warn};
 
+use crate::anti_ban::{InboundCooldown, ThrottleDecision};
 use crate::waha::{WahaAdapter, extract_message_id};
 
 type HmacSha512 = Hmac<Sha512>;
@@ -26,6 +27,27 @@ pub struct WebhookState {
     pub engine: Arc<MalabarEngine>,
     pub adapter: Arc<WahaAdapter>,
     pub webhook_secret: Option<String>,
+    pub inbound_cooldown: Arc<InboundCooldown>,
+}
+
+impl WebhookState {
+    pub fn new(
+        engine: Arc<MalabarEngine>,
+        adapter: Arc<WahaAdapter>,
+        webhook_secret: Option<String>,
+    ) -> Self {
+        Self {
+            engine,
+            adapter,
+            webhook_secret,
+            inbound_cooldown: Arc::new(InboundCooldown::default()),
+        }
+    }
+
+    pub fn with_inbound_cooldown(mut self, inbound_cooldown: Arc<InboundCooldown>) -> Self {
+        self.inbound_cooldown = inbound_cooldown;
+        self
+    }
 }
 
 pub fn webhook_router(state: WebhookState) -> Router {
@@ -108,7 +130,8 @@ async fn handle_webhook(
         return StatusCode::OK;
     };
 
-    let events = normalize_events(event_name, payload, &state.adapter).await;
+    let events =
+        normalize_events(event_name, payload, &state.adapter, &state.inbound_cooldown).await;
     for event in events {
         if let Err(e) = state.engine.handle_event(event).await {
             error!(error = %e, event_name, "malabar-core failed handling WAHA event");
@@ -122,13 +145,14 @@ async fn normalize_events(
     event_name: &str,
     payload: &Value,
     adapter: &WahaAdapter,
+    inbound_cooldown: &InboundCooldown,
 ) -> Vec<RoomEvent> {
     match event_name {
-        "message" => normalize_message(payload, adapter)
+        "message" => normalize_message(payload, adapter, inbound_cooldown)
             .await
             .into_iter()
             .collect(),
-        "message.reaction" => normalize_reaction(payload, adapter)
+        "message.reaction" => normalize_reaction(payload, adapter, inbound_cooldown)
             .await
             .into_iter()
             .collect(),
@@ -143,7 +167,11 @@ async fn normalize_events(
     }
 }
 
-async fn normalize_message(payload: &Value, adapter: &WahaAdapter) -> Option<RoomEvent> {
+async fn normalize_message(
+    payload: &Value,
+    adapter: &WahaAdapter,
+    inbound_cooldown: &InboundCooldown,
+) -> Option<RoomEvent> {
     if payload
         .get("fromMe")
         .and_then(Value::as_bool)
@@ -153,14 +181,18 @@ async fn normalize_message(payload: &Value, adapter: &WahaAdapter) -> Option<Roo
     }
 
     let chat_id = payload.get("from").and_then(Value::as_str)?;
+    let message_id = extract_message_id(payload)?;
     let room_kind = classify_room_kind(chat_id);
     let sender_id = resolve_sender_id(payload, chat_id, room_kind);
+    if !allow_inbound(inbound_cooldown, "message", chat_id, &sender_id) {
+        return None;
+    }
+
     let is_platform_admin = match room_kind {
         RoomKind::Dm => true,
         RoomKind::Group => adapter.is_group_admin(chat_id, &sender_id).await,
     };
 
-    let message_id = extract_message_id(payload)?;
     let text = payload
         .get("body")
         .and_then(Value::as_str)
@@ -190,7 +222,11 @@ async fn normalize_message(payload: &Value, adapter: &WahaAdapter) -> Option<Roo
     })
 }
 
-async fn normalize_reaction(payload: &Value, adapter: &WahaAdapter) -> Option<RoomEvent> {
+async fn normalize_reaction(
+    payload: &Value,
+    adapter: &WahaAdapter,
+    inbound_cooldown: &InboundCooldown,
+) -> Option<RoomEvent> {
     if payload
         .get("fromMe")
         .and_then(Value::as_bool)
@@ -214,6 +250,10 @@ async fn normalize_reaction(payload: &Value, adapter: &WahaAdapter) -> Option<Ro
 
     let room_kind = classify_room_kind(chat_id);
     let sender_id = resolve_sender_id(payload, chat_id, room_kind);
+    if !allow_inbound(inbound_cooldown, "message.reaction", chat_id, &sender_id) {
+        return None;
+    }
+
     let is_platform_admin = match room_kind {
         RoomKind::Dm => true,
         RoomKind::Group => adapter.is_group_admin(chat_id, &sender_id).await,
@@ -233,6 +273,37 @@ async fn normalize_reaction(payload: &Value, adapter: &WahaAdapter) -> Option<Ro
             timestamp: extract_timestamp(payload),
         },
     })
+}
+
+fn allow_inbound(
+    cooldown: &InboundCooldown,
+    event_name: &str,
+    chat_id: &str,
+    sender_id: &str,
+) -> bool {
+    match cooldown.check(chat_id, sender_id) {
+        ThrottleDecision::Allowed => true,
+        ThrottleDecision::DroppedUser => {
+            warn!(
+                event = event_name,
+                chat_id,
+                sender_id,
+                scope = "user",
+                "throttled inbound WAHA event; silently dropping"
+            );
+            false
+        }
+        ThrottleDecision::DroppedRoom => {
+            warn!(
+                event = event_name,
+                chat_id,
+                sender_id,
+                scope = "room",
+                "throttled inbound WAHA event; silently dropping"
+            );
+            false
+        }
+    }
 }
 
 fn normalize_group_participants(payload: &Value, adapter: &WahaAdapter) -> Vec<RoomEvent> {

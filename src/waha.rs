@@ -7,11 +7,16 @@ use malabar_core::{
     ActionReceipt, AttachmentKind, CoreError, PlatformAction, PlatformAdapter, PlatformCapability,
     Result,
 };
-use reqwest::{Client, RequestBuilder};
+use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::{Map, Value, json};
-use tracing::warn;
+use tracing::{debug, warn};
+
+use crate::anti_ban::{
+    OutboundActionKind, OutboundRateLimitConfig, OutboundRateLimiter, RateLimitPermit, TypingConfig,
+};
 
 const DEFAULT_ADMIN_CACHE_TTL: Duration = Duration::from_secs(60);
+const TYPING_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct WahaConfig {
@@ -20,6 +25,8 @@ pub struct WahaConfig {
     pub session: String,
     pub instance_id: String,
     pub admin_cache_ttl: Duration,
+    pub rate_limit: OutboundRateLimitConfig,
+    pub typing: TypingConfig,
 }
 
 impl WahaConfig {
@@ -35,7 +42,19 @@ impl WahaConfig {
             session: session.into(),
             instance_id: instance_id.into(),
             admin_cache_ttl: DEFAULT_ADMIN_CACHE_TTL,
+            rate_limit: OutboundRateLimitConfig::default(),
+            typing: TypingConfig::default(),
         }
+    }
+
+    pub fn with_rate_limit(mut self, rate_limit: OutboundRateLimitConfig) -> Self {
+        self.rate_limit = rate_limit;
+        self
+    }
+
+    pub fn with_typing(mut self, typing: TypingConfig) -> Self {
+        self.typing = typing;
+        self
     }
 }
 
@@ -43,6 +62,7 @@ pub struct WahaAdapter {
     config: WahaConfig,
     client: Client,
     admin_cache: RwLock<HashMap<String, (Instant, HashSet<String>)>>,
+    rate_limiter: OutboundRateLimiter,
 }
 
 impl WahaAdapter {
@@ -51,10 +71,12 @@ impl WahaAdapter {
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| CoreError::Platform(format!("failed to build HTTP client: {e}")))?;
+        let rate_limiter = OutboundRateLimiter::new(config.rate_limit.clone());
         Ok(Self {
             config,
             client,
             admin_cache: RwLock::new(HashMap::new()),
+            rate_limiter,
         })
     }
 
@@ -185,31 +207,124 @@ impl WahaAdapter {
         parse_response(path, resp).await
     }
 
-    async fn put_json(&self, path: &str, body: &Value) -> Result<Value> {
+    async fn outbound_post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let url = format!("{}{}", self.config.base_url, path);
+        let resp = self
+            .with_auth(self.client.post(&url).json(body))
+            .send()
+            .await
+            .map_err(|e| CoreError::Platform(format!("WAHA POST {path} failed: {e}")))?;
+        self.handle_outbound_response(path, resp).await
+    }
+
+    async fn outbound_put_json(&self, path: &str, body: &Value) -> Result<Value> {
         let url = format!("{}{}", self.config.base_url, path);
         let resp = self
             .with_auth(self.client.put(&url).json(body))
             .send()
             .await
             .map_err(|e| CoreError::Platform(format!("WAHA PUT {path} failed: {e}")))?;
-        parse_response(path, resp).await
+        self.handle_outbound_response(path, resp).await
     }
 
-    async fn delete_path(&self, path: &str) -> Result<()> {
+    async fn outbound_delete_path(&self, path: &str) -> Result<()> {
         let url = format!("{}{}", self.config.base_url, path);
         let resp = self
             .with_auth(self.client.delete(&url))
             .send()
             .await
             .map_err(|e| CoreError::Platform(format!("WAHA DELETE {path} failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+        let _ = self.handle_outbound_response(path, resp).await?;
+        Ok(())
+    }
+
+    async fn handle_outbound_response(&self, path: &str, resp: reqwest::Response) -> Result<Value> {
+        let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| CoreError::Platform(format!("failed reading WAHA {path} body: {e}")))?;
+
+        if !status.is_success() {
+            if is_rate_limit_response(status, &text) {
+                self.rate_limiter.record_backoff(retry_after);
+            }
             return Err(CoreError::Platform(format!(
-                "WAHA DELETE {path} returned {status}: {text}"
+                "WAHA {path} returned {status}: {text}"
             )));
         }
-        Ok(())
+
+        self.rate_limiter.record_success();
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| CoreError::Platform(format!("invalid JSON from WAHA {path}: {e}")))
+    }
+
+    /// Best-effort brief typing indicator before sending text/media messages.
+    /// Never fails the outbound send if WAHA rejects or times out on `/api/startTyping`.
+    async fn maybe_simulate_typing(&self, chat_id: &str, permit: &RateLimitPermit) {
+        if !self.config.typing.enabled || self.config.typing.duration.is_zero() {
+            return;
+        }
+        let budget = permit
+            .remaining_budget()
+            .map_or(self.config.typing.duration, |rem| {
+                self.config.typing.duration.min(rem)
+            });
+        if budget.is_zero() {
+            return;
+        }
+
+        let url = format!("{}/api/startTyping", self.config.base_url);
+        let body = json!({
+            "session": self.config.session,
+            "chatId": chat_id,
+        });
+        match self
+            .with_auth(
+                self.client
+                    .post(&url)
+                    .timeout(TYPING_REQUEST_TIMEOUT.min(budget))
+                    .json(&body),
+            )
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let pause = permit
+                    .remaining_budget()
+                    .map_or(self.config.typing.duration, |rem| {
+                        self.config.typing.duration.min(rem)
+                    });
+                if !pause.is_zero() {
+                    tokio::time::sleep(pause).await;
+                }
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let retry_after = parse_retry_after(resp.headers());
+                let text = resp.text().await.unwrap_or_default();
+                if is_rate_limit_response(status, &text) {
+                    self.rate_limiter.record_backoff(retry_after);
+                } else {
+                    debug!(
+                        status = %status,
+                        chat_id,
+                        "WAHA startTyping returned non-success; continuing with message send"
+                    );
+                }
+            }
+            Err(e) => {
+                debug!(
+                    error = %e,
+                    chat_id,
+                    "WAHA startTyping failed; continuing with message send"
+                );
+            }
+        }
     }
 }
 
@@ -238,7 +353,39 @@ impl PlatformAdapter for WahaAdapter {
     }
 
     async fn execute(&self, action: PlatformAction) -> Result<ActionReceipt> {
-        match action {
+        let (target_chat, action_kind, supports_typing) = match &action {
+            PlatformAction::SendMessage { room, .. } => (
+                room.remote_room_id.as_str(),
+                OutboundActionKind::Message,
+                true,
+            ),
+            PlatformAction::SendDm { user_id, .. } => {
+                (user_id.as_str(), OutboundActionKind::Dm, true)
+            }
+            PlatformAction::React { room, .. } => (
+                room.remote_room_id.as_str(),
+                OutboundActionKind::React,
+                false,
+            ),
+            PlatformAction::DeleteMessage { room, .. } => (
+                room.remote_room_id.as_str(),
+                OutboundActionKind::Delete,
+                false,
+            ),
+            PlatformAction::SendPoll { room, .. } => (
+                room.remote_room_id.as_str(),
+                OutboundActionKind::Poll,
+                false,
+            ),
+        };
+
+        let permit = self.rate_limiter.acquire(target_chat, action_kind).await?;
+        if supports_typing {
+            self.maybe_simulate_typing(target_chat, &permit).await;
+            self.rate_limiter.check_backoff()?;
+        }
+
+        let res = match action {
             PlatformAction::SendMessage {
                 room,
                 text,
@@ -285,7 +432,7 @@ impl PlatformAdapter for WahaAdapter {
                         (endpoint, Value::Object(obj))
                     }
                 };
-                let resp = self.post_json(endpoint, &body).await?;
+                let resp = self.outbound_post_json(endpoint, &body).await?;
                 Ok(ActionReceipt {
                     message_id: extract_message_id(&resp),
                 })
@@ -297,7 +444,7 @@ impl PlatformAdapter for WahaAdapter {
                     "chatId": user_id,
                     "text": text,
                 });
-                let resp = self.post_json("/api/sendText", &body).await?;
+                let resp = self.outbound_post_json("/api/sendText", &body).await?;
                 Ok(ActionReceipt {
                     message_id: extract_message_id(&resp),
                 })
@@ -314,7 +461,7 @@ impl PlatformAdapter for WahaAdapter {
                     "messageId": message_id,
                     "reaction": emoji,
                 });
-                let _ = self.put_json("/api/reaction", &body).await?;
+                let _ = self.outbound_put_json("/api/reaction", &body).await?;
                 Ok(ActionReceipt::default())
             }
 
@@ -325,7 +472,7 @@ impl PlatformAdapter for WahaAdapter {
                     encode_path_segment(&room.remote_room_id),
                     encode_path_segment(&message_id),
                 );
-                self.delete_path(&path).await?;
+                self.outbound_delete_path(&path).await?;
                 Ok(ActionReceipt::default())
             }
 
@@ -344,12 +491,14 @@ impl PlatformAdapter for WahaAdapter {
                         "multipleAnswers": allow_multiple,
                     }
                 });
-                let resp = self.post_json("/api/sendPoll", &body).await?;
+                let resp = self.outbound_post_json("/api/sendPoll", &body).await?;
                 Ok(ActionReceipt {
                     message_id: extract_message_id(&resp),
                 })
             }
-        }
+        };
+        drop(permit);
+        res
     }
 }
 
@@ -369,6 +518,38 @@ async fn parse_response(path: &str, resp: reqwest::Response) -> Result<Value> {
     }
     serde_json::from_str(&text)
         .map_err(|e| CoreError::Platform(format!("invalid JSON from WAHA {path}: {e}")))
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let dt = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
+    let delta = dt.signed_duration_since(chrono::Utc::now());
+    Some(Duration::from_secs(delta.num_seconds().max(0) as u64))
+}
+
+fn is_rate_limit_response(status: StatusCode, body: &str) -> bool {
+    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+        return true;
+    }
+    if status.is_server_error() {
+        let lower: String = body
+            .chars()
+            .take(512)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        return lower.contains("rate-overlimit")
+            || lower.contains("rate limit")
+            || lower.contains("too many requests")
+            || lower.contains("flood");
+    }
+    false
 }
 
 /// Extract message ID from WAHA responses across engines (`id: "..."` or `id._serialized`).
@@ -435,4 +616,50 @@ pub fn encode_path_segment(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+    use super::*;
+
+    #[test]
+    fn parse_retry_after_handles_seconds_dates_and_invalid() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("42"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(42)));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-delay"));
+        assert_eq!(parse_retry_after(&headers), None);
+
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
+        headers.insert(RETRY_AFTER, HeaderValue::from_str(&future).unwrap());
+        let parsed = parse_retry_after(&headers).expect("rfc2822 date should parse");
+        assert!(parsed >= Duration::from_secs(25) && parsed <= Duration::from_secs(35));
+    }
+
+    #[test]
+    fn is_rate_limit_response_matches_429_503_and_rate_limit_5xx() {
+        assert!(is_rate_limit_response(StatusCode::TOO_MANY_REQUESTS, ""));
+        assert!(is_rate_limit_response(StatusCode::SERVICE_UNAVAILABLE, ""));
+        assert!(is_rate_limit_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":"WhatsApp rate-overlimit"}"#
+        ));
+        assert!(is_rate_limit_response(
+            StatusCode::BAD_GATEWAY,
+            "Too Many Requests from upstream"
+        ));
+        assert!(!is_rate_limit_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":"invalid chatId format"}"#
+        ));
+        assert!(!is_rate_limit_response(
+            StatusCode::BAD_REQUEST,
+            "rate limit mentioned in 400"
+        ));
+    }
 }
