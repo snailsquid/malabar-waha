@@ -1,0 +1,21 @@
+[package]
+name = "malabar-waha"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "WAHA (WhatsApp HTTP API) PlatformAdapter and webhook bridge for malabar-core"
+
+[dependencies]
+# shortcut: pinned to local git repo commit until snailsquid/walrus is merged to main; switch to github/crates.io dep once merged
+malabar-core = { git = "file:///Users/ark/Projects/malabar", rev = "e4054996e616e0daaa1c510b8ae22225ec00efa9" }
+async-trait = "0.1"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+hmac = "0.12"
+reqwest = { version = "0.13", features = ["json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
