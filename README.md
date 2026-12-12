@@ -6,6 +6,7 @@ WAHA (WhatsApp HTTP API, `GOWS` engine) `PlatformAdapter` and webhook bridge for
 - Implements `malabar_core::PlatformAdapter` over WAHA's REST API (`sendText`, `sendImage`, `sendVideo`, `sendVoice`, `sendFile`, `sendPoll`, `PUT /api/reaction`, `DELETE` message).
 - Receives WAHA webhooks at `POST /webhook` with constant-time HMAC-SHA512 (`X-Webhook-Hmac`) verification and normalizes `message`, `message.reaction`, and `group.v2.participants` (`join` / `leave`) into `RoomEvent`s.
 - Resolves group admin status (`Sender.is_platform_admin`) via cached `GET /api/{session}/groups/{id}` lookups, invalidated automatically on `group.v2.participants` updates.
+- Loads plugins from `MALABAR_MARKETPLACE_URL` (defaults to [`malabar-registry`](https://github.com/snailsquid/malabar-registry)) and/or `MALABAR_PLUGINS_DIR` (`CompositeRegistry` when both are set).
 
 ## Quickstart
 1. Copy `.env.example` and set the WAHA URL, API key, and webhook HMAC secret provided by **Patric DevOps**:
