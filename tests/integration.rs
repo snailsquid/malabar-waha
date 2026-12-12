@@ -24,6 +24,7 @@ type RecordedCall = (String, String, Option<String>, Value);
 struct MockWahaState {
     calls: Arc<Mutex<Vec<RecordedCall>>>,
     group_lookups: Arc<Mutex<usize>>,
+    session_exists: Arc<Mutex<bool>>,
 }
 
 async fn spawn_mock_waha() -> (String, MockWahaState) {
@@ -91,6 +92,26 @@ async fn spawn_mock_waha() -> (String, MockWahaState) {
                     }))
                 },
             ),
+        )
+        .route(
+            "/api/sessions",
+            post(|State(s): State<MockWahaState>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                let key = headers.get("x-api-key").and_then(|v| v.to_str().ok()).map(ToString::to_string);
+                *s.session_exists.lock().await = true;
+                s.calls.lock().await.push(("POST".into(), "/api/sessions".into(), key, body));
+                (StatusCode::CREATED, Json(json!({ "name": "default" })))
+            }),
+        )
+        .route(
+            "/api/sessions/{session}",
+            put(|State(s): State<MockWahaState>, headers: HeaderMap, Path(session): Path<String>, Json(body): Json<Value>| async move {
+                let key = headers.get("x-api-key").and_then(|v| v.to_str().ok()).map(ToString::to_string);
+                if !*s.session_exists.lock().await {
+                    return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" })));
+                }
+                s.calls.lock().await.push(("PUT".into(), format!("/api/sessions/{session}"), key, body));
+                (StatusCode::OK, Json(json!({ "name": session })))
+            }),
         )
         .with_state(state.clone());
 
@@ -397,4 +418,44 @@ async fn webhook_verifies_hmac_routes_to_engine_and_caches_group_admins() {
     let calls = mock.calls.lock().await;
     assert!(calls.len() >= 2);
     assert!(calls[0].3["text"].as_str().unwrap_or("").contains("?"));
+}
+
+#[tokio::test]
+async fn ensure_session_webhook_creates_on_404_and_updates_when_existing() {
+    let (base_url, mock) = spawn_mock_waha().await;
+    let adapter = WahaAdapter::new(WahaConfig::new(
+        base_url,
+        Some("api-key".into()),
+        "default",
+        "waha-1",
+    ))
+    .unwrap();
+
+    // Session does not exist yet -> PUT returns 404, falls back to POST /api/sessions with hmac.key.
+    adapter
+        .ensure_session_webhook("http://100.70.135.78:8080/webhook", Some("hmac-secret"))
+        .await
+        .unwrap();
+
+    // Session now exists -> PUT /api/sessions/default succeeds directly.
+    adapter
+        .ensure_session_webhook("http://100.70.135.78:8080/webhook", Some("hmac-secret"))
+        .await
+        .unwrap();
+
+    let calls = mock.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "POST");
+    assert_eq!(calls[0].1, "/api/sessions");
+    assert_eq!(calls[0].3["name"], "default");
+    assert_eq!(
+        calls[0].3["config"]["webhooks"][0]["hmac"]["key"],
+        "hmac-secret"
+    );
+    assert_eq!(calls[1].0, "PUT");
+    assert_eq!(calls[1].1, "/api/sessions/default");
+    assert_eq!(
+        calls[1].3["config"]["webhooks"][0]["url"],
+        "http://100.70.135.78:8080/webhook"
+    );
 }

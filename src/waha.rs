@@ -68,6 +68,54 @@ impl WahaAdapter {
         }
     }
 
+    /// Upsert this adapter's WAHA session webhook config (updates via PUT, or creates via POST on 404).
+    pub async fn ensure_session_webhook(
+        &self,
+        webhook_url: &str,
+        hmac_key: Option<&str>,
+    ) -> Result<()> {
+        let mut webhook = Map::new();
+        webhook.insert("url".into(), json!(webhook_url));
+        webhook.insert(
+            "events".into(),
+            json!([
+                "message",
+                "message.reaction",
+                "group.v2.join",
+                "group.v2.leave",
+                "group.v2.participants",
+            ]),
+        );
+        if let Some(key) = hmac_key.filter(|k| !k.trim().is_empty()) {
+            webhook.insert("hmac".into(), json!({ "key": key }));
+        }
+        let config = json!({ "webhooks": [Value::Object(webhook)] });
+
+        let put_path = format!(
+            "/api/sessions/{}",
+            encode_path_segment(&self.config.session)
+        );
+        let put_url = format!("{}{}", self.config.base_url, put_path);
+        let resp = self
+            .with_auth(self.client.put(&put_url).json(&json!({ "config": config })))
+            .send()
+            .await
+            .map_err(|e| CoreError::Platform(format!("WAHA PUT {put_path} failed: {e}")))?;
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            let create_body = json!({
+                "name": self.config.session,
+                "start": true,
+                "config": config,
+            });
+            let _ = self.post_json("/api/sessions", &create_body).await?;
+            return Ok(());
+        }
+
+        let _ = parse_response(&put_path, resp).await?;
+        Ok(())
+    }
+
     /// Resolve whether `user_id` is an admin in `group_id`. Fails closed (`false`) on error.
     pub async fn is_group_admin(&self, group_id: &str, user_id: &str) -> bool {
         if let Ok(cache) = self.admin_cache.read()

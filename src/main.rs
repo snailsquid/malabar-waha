@@ -22,6 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let waha_session = env_or("WAHA_SESSION", "default");
     let instance_id = env_or("ADAPTER_INSTANCE_ID", &format!("waha-{waha_session}"));
     let webhook_secret = env_opt("WAHA_WEBHOOK_SECRET");
+    let webhook_public_url = env_opt("WAHA_WEBHOOK_PUBLIC_URL");
     let bind_addr = env_or("BIND_ADDR", "0.0.0.0:8080");
     let db_path = env_or("MALABAR_DB", ".malabar-waha.db");
     let plugins_dir = PathBuf::from(env_or("MALABAR_PLUGINS_DIR", "./plugins"));
@@ -73,6 +74,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         waha_session,
         instance_id,
     ))?);
+    if let Some(url) = webhook_public_url.as_deref() {
+        adapter
+            .ensure_session_webhook(url, webhook_secret.as_deref())
+            .await?;
+        info!(%url, session = adapter.session(), "registered WAHA session webhook");
+    }
     engine.register_adapter(adapter.clone());
 
     let (shutdown_tx, sched_handle) = engine.spawn_scheduler(Duration::from_secs(1));
